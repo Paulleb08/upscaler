@@ -165,11 +165,11 @@ function busiest(bitmap, r) {
 }
 
 // ---- Claude looks at real attempts on two details and picks the best one ----
-let claude = null;
+let judgeApi = null;   // not named `claude`: the artifact viewer locks that global, and redeclaring it kills the whole script
 const claudeReady = (async () => {
   const s = await window.claude?.use?.('sample');
-  if ((await s?.limits())?.images?.maxCount >= 2) claude = s;
-  return !!claude;
+  if ((await s?.limits())?.images?.maxCount >= 2) judgeApi = s;
+  return !!judgeApi;
 })().catch(() => false);
 
 const ASK = n => `You are the quality judge of a photo restoration tool. The owner wants the photo to look as if it had never been degraded: truly sharp, with natural detail, and still the same picture.
@@ -203,7 +203,7 @@ async function judge(bitmap, name, scales, tick, say) {
   const images = await Promise.all([whole, sheet].map(c => new Promise(ok => c.toBlob(ok, 'image/jpeg', .92))));
   free(whole); free(sheet);
   say('Claude compare les essais…');
-  const v = await claude.json(ASK(scales.length), { images, modelTier: 'complex' });
+  const v = await judgeApi.json(ASK(scales.length), { images, modelTier: 'complex' });
   const i = 'ABCD'.indexOf(v?.choix), unit = n => Math.max(0, Math.min(1, Number(n) || 0));
   if (i < 0 || i > scales.length) throw { code: 'invalid_json' };
   return { scale: i ? scales[i - 1] : 0, sharpen: unit(v.nettete), contrast: unit(v.contraste), note: 'Claude : ' + String(v.raison || '').slice(0, 220) };
@@ -217,7 +217,7 @@ async function makePlan(bitmap, name, useClaude, tick, say) {
   const real = Math.min(1, 1.85 / edgeWidth(g.getImageData(0, 0, r, r).data, r, r)), cap = Math.min(1, Math.sqrt(MAX_IN / (w * h)));
   free(c);
   const plan = { real, scale: Math.min(real, cap), sharpen: 0, contrast: 0, note: '' };
-  if (!useClaude || !await claudeReady || !claude) return plan;
+  if (!useClaude || !await claudeReady || !judgeApi) return plan;
   const scales = [];
   for (const k of [.7, 1, 1.4]) { const s = Math.min(1, cap, real * k); if (!scales.length || s > scales.at(-1) * 1.1) scales.push(s); }
   try {
@@ -225,7 +225,7 @@ async function makePlan(bitmap, name, useClaude, tick, say) {
   } catch (e) {
     if (!e?.code) throw e;   // cancelled, or the engine itself failed
     console.warn('Claude', e.code, e.message);
-    if (/not_granted|disabled|not_declared|removed|unavailable/.test(e.code)) claude = null;
+    if (/not_granted|disabled|not_declared|removed|unavailable/.test(e.code)) judgeApi = null;
     return { ...plan, note: e.code === 'rate_limited' ? 'Limite d’utilisation de Claude atteinte : réglage automatique utilisé.' : 'Claude n’a pas répondu : réglage automatique utilisé.' };
   }
 }
