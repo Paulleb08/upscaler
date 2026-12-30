@@ -1,27 +1,43 @@
 // Photo restoration: Real-ESRGAN rebuilds detail lost to blur, noise and compression; Claude judges which attempt looks best.
 // restore(bitmap, W, H, opts) resolves to a W×H canvas. Uses `resizer` (pica) from the page.
-const PAD = 12;
+const PAD = 8;
 let T = 96, STEP = T - 2 * PAD;                // network tile, in input pixels: small enough for a phone's memory
 const MAX_IN = 1040000;                        // input pixels per pass: ×16 stays under the iOS canvas limit (16.7 Mpx)
 const mk = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 const free = c => { if (c instanceof HTMLCanvasElement) c.width = c.height = 0; };
 
 // ---- Engine: both networks written directly in TensorFlow.js ops, weights stored as integers ----
-let ready;
-const script = src => new Promise((ok, no) => document.head.append(Object.assign(document.createElement('script'), { src, onload: ok, onerror: () => no(new Error('chargement impossible : ' + src)) })));
+let ready, gpuLost;
+const scripts = {};
+const script = src => scripts[src] ??= new Promise((ok, no) => document.head.append(Object.assign(document.createElement('script'), { src, onload: ok, onerror: () => { delete scripts[src]; no(new Error('chargement impossible : ' + src)); } })));
 async function backend() {
   await script('vendor/tf.min.js');
   if (navigator.gpu) try {
     await script('vendor/tf-backend-webgpu.min.js');
     if (await tf.setBackend('webgpu')) {
       if (!matchMedia('(pointer: coarse)').matches) { T = 128; STEP = T - 2 * PAD; }
-      return tf.ready();
+      await tf.ready();
+      return gpuLost = lost(ok => tf.backend().device.lost.then(ok));
     }
   } catch (e) { console.warn('WebGPU indisponible', e); }
   tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', 128 * 1048576);   // hand unused memory back instead of hoarding it
   tf.env().set('WEBGL_FLUSH_THRESHOLD', 1);   // send work in small batches: browsers cut off a GPU that stays busy too long
   await tf.setBackend('webgl');
   await tf.ready();
+  gpuLost = lost(ok => tf.backend().gpgpu.gl.canvas.addEventListener('webglcontextlost', ok));
+}
+// Phones take the GPU back from pages left in the background, and pending work then never ends: fail instead of waiting forever.
+function lost(watch) {
+  const p = new Promise((_, no) => watch(() => no(new Error('carte graphique reprise par le système'))));
+  p.catch(() => {});
+  return p;
+}
+const orLost = p => Promise.race([p, gpuLost]);
+// Starts the engine afresh after such a loss.
+function resetEngine() {
+  for (const k in models) delete models[k];
+  ready = null;
+  try { window.tf?.engine().reset(); } catch (e) { console.warn(e); }
 }
 
 const seq = n => [...Array(n).keys()];
@@ -56,31 +72,60 @@ async function loadModel(name, say) {
   }
   return p;
 }
-const conv = (x, l, activation = 'linear', extra) => tf.fused.conv2d({ x, ...l, strides: 1, pad: 'same', activation, ...extra });
+let work = 0;   // multiplications sent to the GPU since the last breath
+const conv = (x, l, activation = 'linear', extra) => {
+  work += x.shape[1] * x.shape[2] * l.filter.size;
+  return tf.fused.conv2d({ x, ...l, strides: 1, pad: 'same', activation, ...extra });
+};
+// A phone draws its whole screen with the same GPU: send it about SLICE ms of work at a time, wait until it is done, then leave a gap.
+const PHONE = matchMedia('(pointer: coarse)').matches, SLICE = 24, GAP = 4;
+let pace = 1, since = 0;   // ms per multiplication, learned as we go; 1 = unknown, so start with single steps
+const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+async function gap() { if (PHONE && !document.hidden) await sleep(GAP); work = 0; since = performance.now(); }
+async function breathe() {
+  if (!PHONE || document.hidden || work * pace < SLICE) return;   // timers crawl in a hidden tab, and nobody is watching
+  const b = tf.backend();
+  if (b.queue) { b.submitQueue(); await orLost(b.queue.onSubmittedWorkDone()); } else await orLost(b.gpgpu.createAndWaitForFence());
+  pace = (Math.min(pace, 1e-6) + (performance.now() - since) / work) / 2;
+  await gap();
+}
+// Runs one step, drops the tensor it replaces, lets the phone breathe.
+async function step(old, fn) { const y = tf.tidy(fn); old?.dispose(); await breathe(); return y; }
 const lrelu = (x, l) => conv(x, l, 'leakyrelu', { leakyreluAlpha: .2 });
 const up2 = x => tf.image.resizeNearestNeighbor(x, [x.shape[1] * 2, x.shape[2] * 2]);
-const nets = {
-  max: (p, x) => {
-    const f = conv(x, p.first);
-    let y = f;
-    for (let i = 0; i < 23; i++) y = tf.tidy(() => {
-      let r = y;
-      for (let k = 0; k < 3; k++) r = tf.tidy(() => {
-        let all = r;
-        for (let j = 0; j < 4; j++) all = tf.concat([all, lrelu(all, p[`${i * 3 + k}.${j}`])], 3);
-        return conv(all, p[`${i * 3 + k}.4`]).mul(.2).add(r);
-      });
-      return r.mul(.2).add(y);
-    });
-    y = f.add(conv(y, p.body));
-    y = tf.tidy(() => lrelu(up2(y), p.up1));
-    y = tf.tidy(() => lrelu(up2(y), p.up2));
-    return conv(lrelu(y, p.hr), p.last);
+// body: the long part, at input size. head: enlarges a piece of its result ×4; it reads less than HALO pixels around.
+const HALO = 2, nets = {
+  max: {
+    async body(p, x) {
+      const f = conv(x, p.first);
+      let y = f;
+      for (let i = 0; i < 23; i++) {
+        let r = y;
+        for (let k = 0; k < 3; k++) {
+          const from = r, l = j => p[`${i * 3 + k}.${j}`];
+          let all = from;
+          for (let j = 0; j < 4; j++) { const a = all; all = await step(a === from ? null : a, () => tf.concat([a, lrelu(a, l(j))], 3)); }
+          r = await step(all, () => conv(all, l(4)).mul(.2).add(from));
+          if (from !== y) from.dispose();
+        }
+        const from = y;
+        y = await step(r, () => r.mul(.2).add(from));
+        if (from !== f) from.dispose();
+      }
+      return step(y, () => f.add(conv(y, p.body)));
+    },
+    async head(p, y) {
+      const a = await step(null, () => lrelu(up2(y), p.up1)), b = await step(a, () => lrelu(up2(a), p.up2));
+      return step(b, () => conv(lrelu(b, p.hr), p.last));
+    },
   },
-  fast: (p, x) => {
-    let y = x;
-    for (let i = 0; i < 66; i += 2) y = tf.tidy(() => tf.prelu(conv(y, p[i]), p[i + 1]));
-    return tf.depthToSpace(conv(y, p[66]), 4).add(up2(up2(x)));
+  fast: {
+    async body(p, x) {
+      let y = x;
+      for (let i = 0; i < 66; i += 2) { const a = y; y = await step(a === x ? null : a, () => tf.prelu(conv(a, p[i]), p[i + 1])); }
+      return step(y, () => conv(y, p[66]).add(tf.tile(x, [1, 1, 1, 16])));   // the 16 copies become the picture enlarged ×4
+    },
+    head: async (p, y) => tf.depthToSpace(y, 4),
   },
 };
 async function getNet(name, say) {
@@ -88,8 +133,10 @@ async function getNet(name, say) {
   return models[name] ??= await loadModel(name, say);
 }
 
-// One pass: canvas in, canvas 4× larger out, tile by tile. tick(done, total) may throw to cancel.
-async function pass(name, src, tick, say) {
+const halves = (at, n) => n < 2 ? [[at, n]] : [[at, n >> 1], [at + (n >> 1), n - (n >> 1)]];
+// One pass: canvas in, canvas 4× larger out, tile by tile. tick(done, total, first) may throw to cancel; first = where computing began.
+// saved: { get(n), put(n, parts) } keeps finished tiles, to skip them when the same pass runs again.
+async function pass(name, src, tick, say, saved) {
   const p = await getNet(name, say), w = src.width, h = src.height;
   // Images smaller than a tile are extended by repeating their last row and column.
   const pw = Math.max(w, T), ph = Math.max(h, T), padded = mk(pw, ph), g = padded.getContext('2d', { willReadFrequently: true });
@@ -98,25 +145,37 @@ async function pass(name, src, tick, say) {
   if (pw > w) g.drawImage(padded, w - 1, 0, 1, h, w, 0, pw - w, h);
   if (ph > h) g.drawImage(padded, 0, h - 1, pw, 1, 0, h, pw, ph - h);
   const out = mk(w * 4, h * 4), o = out.getContext('2d'), sx = w > T ? STEP : T, sy = h > T ? STEP : T, nx = Math.ceil(w / sx), ny = Math.ceil(h / sy);
-  const tile = mk(T * 4, T * 4), t = tile.getContext('2d');
+  let first;
   try {
     for (let n = 0; n < nx * ny; n++) {
-      tick(n, nx * ny);
-      const cx = n % nx * sx, cy = Math.floor(n / nx) * sy;
+      const before = await saved?.get(n), parts = [];
+      if (before) { for (const [im, px, py] of before) o.putImageData(im, px, py); continue; }
+      tick(n, nx * ny, first ??= n);
+      const cx = n % nx * sx, cy = Math.floor(n / nx) * sy, cw = Math.min(sx, w - cx), ch = Math.min(sy, h - cy);
       const x = Math.max(0, Math.min(cx - PAD, pw - T)), y = Math.max(0, Math.min(cy - PAD, ph - T));
-      const res = tf.tidy(() => nets[name](p, tf.browser.fromPixels(g.getImageData(x, y, T, T)).toFloat().div(255).expandDims(0)));
-      const d = await res.data();
-      res.dispose();
-      if (!Number.isFinite(d[0])) throw new Error('calcul impossible sur cette carte graphique');
-      const im = t.createImageData(T * 4, T * 4);
-      for (let i = 0, j = 0; i < d.length; i += 3, j += 4) { im.data[j] = d[i] * 255; im.data[j + 1] = d[i + 1] * 255; im.data[j + 2] = d[i + 2] * 255; im.data[j + 3] = 255; }
-      t.putImageData(im, 0, 0);
-      const cw = Math.min(sx, w - cx) * 4, ch = Math.min(sy, h - cy) * 4;
-      o.drawImage(tile, (cx - x) * 4, (cy - y) * 4, cw, ch, cx * 4, cy * 4, cw, ch);
+      tf.engine().startScope();   // frees everything this tile made, even when cancelled
+      try {
+        await gap();
+        const feat = await nets[name].body(p, tf.tidy(() => tf.browser.fromPixels(g.getImageData(x, y, T, T)).toFloat().div(255).expandDims(0)));
+        // The enlarging steps are the heaviest single ones: quarter by quarter.
+        for (const [qx, qw] of halves(cx, cw)) for (const [qy, qh] of halves(cy, ch)) {
+          const x0 = Math.max(0, qx - x - HALO), y0 = Math.max(0, qy - y - HALO), x1 = Math.min(T, qx - x + qw + HALO), y1 = Math.min(T, qy - y + qh + HALO);
+          const res = await nets[name].head(p, feat.slice([0, y0, x0, 0], [1, y1 - y0, x1 - x0, -1])), d = await orLost(res.data());
+          if (!Number.isFinite(d[0])) throw new Error('calcul impossible sur cette carte graphique');
+          const im = o.createImageData(qw * 4, qh * 4), row = (x1 - x0) * 4;
+          for (let v = 0, j = 0; v < qh * 4; v++) for (let u = 0, i = (((qy - y - y0) * 4 + v) * row + (qx - x - x0) * 4) * 3; u < qw * 4; u++, i += 3, j += 4) {
+            im.data[j] = d[i] * 255; im.data[j + 1] = d[i + 1] * 255; im.data[j + 2] = d[i + 2] * 255; im.data[j + 3] = 255;
+          }
+          o.putImageData(im, qx * 4, qy * 4);
+          parts.push([im, qx * 4, qy * 4]);
+          await gap();
+        }
+      } finally { tf.engine().endScope(); }
+      await saved?.put(n, parts);
     }
     tick(nx * ny, nx * ny);
     return out;
-  } catch (e) { free(out); throw e; } finally { free(padded); free(tile); }
+  } catch (e) { free(out); throw e; } finally { free(padded); }
 }
 
 async function shrink(src, w, h, opts) {
@@ -230,7 +289,7 @@ async function makePlan(bitmap, name, useClaude, tick, say) {
   }
 }
 
-async function restore(bitmap, W, H, { name, plan, tick, say }) {
+async function restore(bitmap, W, H, { name, plan, tick, say, tiles }) {
   const { width: w, height: h } = bitmap;
   // Without Claude's opinion, a photo that already holds more real detail than the target can show is only resized.
   const plain = !plan.scale || (!plan.judged && w * plan.real >= W);
@@ -244,12 +303,12 @@ async function restore(bitmap, W, H, { name, plan, tick, say }) {
       if (input !== src) free(src);
       let t0;
       try {
-        src = await pass(name, input, (i, total) => {
+        src = await pass(name, input, (i, total, from) => {
           tick();
-          if (i === 1) t0 = performance.now();   // the first tile compiles the shaders: not a fair sample
-          const left = i > 2 ? (performance.now() - t0) / (i - 1) * (total - i) / 1000 : 0;
+          if (i === from + 1) t0 = performance.now();   // the first tile compiles the shaders: not a fair sample
+          const left = i > from + 2 ? (performance.now() - t0) / (i - from - 1) * (total - i) / 1000 : 0;
           say(`Restauration${n ? ' (2ᵉ passage)' : ''} : ${Math.round(i / total * 100)} %` + (left > 90 ? ` · encore ${Math.round(left / 60)} min` : left > 5 ? ` · encore ${Math.round(left)} s` : ''));
-        }, say);
+        }, say, tiles?.([name, n, input.width, input.height, T].join()));
       } finally { free(input); }
     }
   }

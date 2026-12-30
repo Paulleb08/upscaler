@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Modification image simple</title>
+<meta name="claude:search" content="Outil photo en français avec deux fonctions : supprimer le fond d’une image, ou restaurer et agrandir des photos floues en 1080p, 2K ou 4K (upscaler). On dépose plusieurs images, on compare avant et après, puis on télécharge tout en ZIP. Page claire avec boutons violets.">
 <meta name="claude:search" content="Outil de retouche d’images en français, avec deux outils séparés : supprimer le fond d’une photo automatiquement, avec un lasso et un pinceau pour garder ou effacer des objets, ou restaurer et agrandir des photos floues ou compressées en 1080p, 2K ou 4K, une par une ou par lot, avec comparaison avant et après. Aussi appelé : détourage, background remover, upscaler 4K.">
 <meta name="description" content="Supprimez le fond de vos images ou rendez-les nettes jusqu’en 4K.">
 <style>
@@ -146,7 +147,7 @@
       </div></div>
     <button id="detect">🔍 Détecter mon appareil</button>
     <p id="detectInfo" aria-live="polite"></p>
-    <p class="help">Les détails perdus (flou, bruit, compression) sont reconstruits. « Qualité maximale » demande un téléchargement de 17 Mo la première fois, et jusqu’à plusieurs minutes par image sur un téléphone.<span id="judgeHelp" hidden> Claude reçoit une copie réduite de la photo et compte dans votre utilisation de Claude. Décochez pour que rien ne quitte votre appareil.</span></p>
+    <p class="help">Les détails perdus (flou, bruit, compression) sont reconstruits. « Qualité maximale » demande un téléchargement de 17 Mo la première fois, et jusqu’à plusieurs minutes par image sur un téléphone. Si vous quittez la page, le travail se met en pause et reprend tout seul là où il en était quand vous revenez. Pour cela, vos photos restent dans ce navigateur, 24 h au plus ou jusqu’à « Tout effacer ».<span id="judgeHelp" hidden> Claude reçoit une copie réduite de la photo et compte dans votre utilisation de Claude. Décochez pour que rien ne quitte votre appareil.</span></p>
   </section>
 
   <div class="bar">
@@ -190,6 +191,7 @@
 <script src="vendor/pica.min.js"></script>
 <script src="vendor/jszip.min.js"></script>
 <script src="restauration.js"></script>
+<script src="reprise.js"></script>
 <script>
 const resizer = pica();
 const items = [];   // { file, el, preview, status: 'queued'|'working'|'done'|'error', blob, url, outName, removed }
@@ -218,10 +220,32 @@ console.assert(fit(1920, 1080, RES['4K'], 'port') + '' === '2160,1215', 'fit 16:
 console.assert(fit(600, 800, RES['4K'], 'port') + '' === '2160,2880', 'fit portrait');
 console.assert(fit(500, 500, RES['1080p'], 'land') + '' === '1080,1080', 'fit square 1080p');
 
-$('task').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== task) { task = v; choose('task', v); document.querySelector('main').dataset.task = v; applySettings(); } };
+$('task').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== task) { setTask(v); applySettings(); } };
+function setTask(v) { task = v; choose('task', v); document.querySelector('main').dataset.task = v; }
 
 function choose(groupId, value) {
   for (const b of $(groupId).querySelectorAll('button')) b.setAttribute('aria-pressed', b.dataset.v === value);
+}
+// What a later visit needs to carry on. Cut-outs are quick to redo by hand and are not kept.
+function keep(i) {
+  if (task !== 'up' || i.mask || i.removed) return;
+  return store.save({ id: i.id, file: i.file, plans: i.plans, stuck: i.stuck, done: i.done,
+    settings: { mode, res, orient, judge: $('judge').checked, device: RES.Appareil } });
+}
+async function resume() {
+  const recs = await store.load();
+  if (!recs.length || items.length) return;
+  const s = recs.at(-1).settings;
+  if (s.device) { RES.Appareil = s.device; deviceButton(); }
+  mode = s.mode; res = s.res; orient = s.orient; $('judge').checked = s.judge;
+  choose('mode', mode); choose('res', res); choose('orient', orient); setTask('up');
+  for (const { settings, ...rec } of recs) {
+    addItem(rec);
+    if (rec.done) finish(rec);
+    else if (rec.stuck > 3) setStatus(rec, 'error', 'Interrompu plusieurs fois au même endroit. Retirez la photo, puis rajoutez-la en mode « Rapide ».');
+  }
+  refresh();
+  run();
 }
 // Settings changed: redo finished images with the new target.
 function applySettings() {
@@ -233,7 +257,8 @@ function applySettings() {
 function requeue(i) {
   if (i.status === 'working') return; // run() sees the change and requeues it itself
   if (i.url) URL.revokeObjectURL(i.url);
-  i.blob = i.url = null;
+  i.blob = i.url = i.done = null;
+  keep(i);
   i.el.querySelector('.cmp').hidden = true;
   i.el.querySelector('.note').textContent = '';
   const a = i.el.querySelector('.dl');
@@ -244,6 +269,7 @@ const todo = i => task === 'up' || i.mask;
 const waitText = i => todo(i) ? 'En attente…' : 'Fond pas encore supprimé';
 // Called by detourage.js when the person validates a cut-out.
 async function cutDone(it, thumb) {
+  store.drop(it.id);
   requeue(it); run();
   const url = URL.createObjectURL(await thumb);
   if (it.removed) return URL.revokeObjectURL(url);
@@ -253,6 +279,12 @@ async function cutDone(it, thumb) {
 $('orient').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== orient) { orient = v; choose('orient', v); applySettings(); } };
 $('res').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== res) { res = v; choose('res', v); applySettings(); } };
 
+function deviceButton() {
+  let btn = $('res').querySelector('[data-v="Appareil"]');
+  if (!btn) $('res').append(btn = document.createElement('button'));
+  btn.dataset.v = 'Appareil';
+  btn.textContent = `Mon appareil (${(orient === 'port' ? [...RES.Appareil].reverse() : RES.Appareil).join(' × ')})`;
+}
 // Physical screen resolution = CSS pixels × devicePixelRatio.
 $('detect').onclick = () => {
   const dpr = window.devicePixelRatio || 1;
@@ -263,12 +295,9 @@ $('detect').onclick = () => {
     return;
   }
   RES.Appareil = [Math.max(w, h), Math.min(w, h)];
-  let btn = $('res').querySelector('[data-v="Appareil"]');
-  if (!btn) $('res').append(btn = document.createElement('button'));
-  btn.dataset.v = 'Appareil';
-  btn.textContent = `Mon appareil (${w} × ${h})`;
-  res = 'Appareil'; choose('res', res);
   orient = h > w ? 'port' : 'land'; choose('orient', orient);
+  deviceButton();
+  res = 'Appareil'; choose('res', res);
   $('detectInfo').textContent = `Écran détecté : ${w} × ${h} px (${orient === 'port' ? 'vertical' : 'paysage'}). Les images sont agrandies à cette taille.`;
   applySettings();
 };
@@ -278,29 +307,47 @@ function outputType(file) {
   return /png|gif|webp|bmp|svg|avif|tiff|icon/i.test(file.type) ? ['image/png', 'png'] : ['image/jpeg', 'jpg'];
 }
 
+let lastId = 0;   // creation time in µs: sorts the photos and dates them
 function addFiles(files) {
+  // No type filter: phones often label gallery/cloud photos "" or octet-stream; the decoder decides and errors are shown.
   for (const file of files) {
-    // No type filter: phones often label gallery/cloud photos "" or octet-stream; the decoder decides and errors are shown.
-    const el = $('tpl').content.firstElementChild.cloneNode(true);
-    const item = { file, el, status: 'queued', plans: {}, preview: URL.createObjectURL(file) };
-    const img = el.querySelector('img');
-    img.onerror = () => img.hidden = true;
-    img.src = item.preview;
-    el.querySelector('.name').textContent = el.querySelector('.name').title = file.name;
-    el.querySelector('.cut').onclick = () => openCutout(item);
-    el.querySelector('.cmp').onclick = () => compare(item);
-    el.querySelector('.rm').onclick = () => removeItem(item);
-    grid.append(el);
-    items.push(item);
-    setStatus(item, 'queued', waitText(item));
+    const item = { id: lastId = Math.max(lastId + 1, Date.now() * 1000), file, plans: {}, stuck: 0 };
+    addItem(item);
+    keep(item);
   }
   refresh();
   run();
   if (task === 'cut' && files.length === 1 && !$('cutDlg').open) openCutout(items.at(-1));
 }
+function addItem(item) {
+  const { file } = item;
+  const el = $('tpl').content.firstElementChild.cloneNode(true);
+  Object.assign(item, { el, status: 'queued', preview: URL.createObjectURL(file) });
+  const img = el.querySelector('img');
+  img.onerror = () => img.hidden = true;
+  img.src = item.preview;
+  el.querySelector('.name').textContent = el.querySelector('.name').title = file.name;
+  el.querySelector('.cut').onclick = () => openCutout(item);
+  el.querySelector('.cmp').onclick = () => compare(item);
+  el.querySelector('.rm').onclick = () => removeItem(item);
+  grid.append(el);
+  items.push(item);
+  setStatus(item, 'queued', waitText(item));
+}
+// Shows a finished image. item.done = { blob, outName, dims, note, up }
+function finish(item) {
+  const { blob, outName, dims, note, up } = item.done, a = item.el.querySelector('.dl');
+  item.blob = blob; item.outName = outName; item.url = URL.createObjectURL(blob);
+  item.el.querySelector('.dims').textContent = dims;
+  item.el.querySelector('.note').textContent = note;
+  a.href = item.url; a.download = outName; a.removeAttribute('aria-disabled');
+  item.el.querySelector('.cmp').hidden = !up;
+  setStatus(item, 'done', `Terminé · ${blob.size < 1048576 ? Math.ceil(blob.size / 1024) + ' Ko' : (blob.size / 1048576).toFixed(1) + ' Mo'}`);
+}
 
 function removeItem(item) {
   item.removed = true;
+  store.drop(item.id);
   URL.revokeObjectURL(item.preview);
   if (item.url) URL.revokeObjectURL(item.url);
   item.el.remove();
@@ -350,11 +397,23 @@ async function run() {
     try {
       bitmap = await createImageBitmap(item.file);
       const [w, h] = up ? fit(bitmap.width, bitmap.height) : [bitmap.width, bitmap.height];
-      item.el.querySelector('.dims').textContent = `${bitmap.width} × ${bitmap.height}` + (up ? ` → ${w} × ${h}` : '');
+      const dims = item.el.querySelector('.dims').textContent = `${bitmap.width} × ${bitmap.height}` + (up ? ` → ${w} × ${h}` : '');
+      let note = '';
       if (up) {
+        item.stuck++;   // back to 0 at the first finished piece: a page that keeps crashing here must not retry forever
+        await keep(item);
         const plan = item.plans[name] ??= await makePlan(bitmap, name, useClaude, tick, say);
-        ({ canvas, plain } = await restore(bitmap, w, h, { name, plan, tick, say }));
-        item.el.querySelector('.note').textContent = plan.note || (plain ? 'Photo déjà nette à cette taille : seulement redimensionnée.' : '');
+        await keep(item);
+        const tiles = mask ? null : key => {
+          const t = store.tiles(item.id, key);
+          return { get: t.get, put: async (n, parts) => {
+            if (item.removed) return;
+            await t.put(n, parts);
+            if (item.stuck) { item.stuck = 0; await keep(item); }
+          } };
+        };
+        ({ canvas, plain } = await restore(bitmap, w, h, { name, plan, tick, say, tiles }));
+        note = plan.note || (plain ? 'Photo déjà nette à cette taille : seulement redimensionnée.' : '');
       } else {
         canvas = document.createElement('canvas');
         canvas.width = w; canvas.height = h;
@@ -374,16 +433,17 @@ async function run() {
       const [mime, ext] = mask ? ['image/png', 'png'] : outputType(item.file);
       const blob = await resizer.toBlob(canvas, mime, 0.95);
       tick();
-      item.blob = blob;
-      item.url = URL.createObjectURL(blob);
-      item.outName = item.file.name.replace(/\.[^.]+$/, '') + (mask ? '_sans-fond' : '') + (up ? `_${tag}_${w}x${h}.` : '.') + ext;
-      const a = item.el.querySelector('.dl');
-      a.href = item.url; a.download = item.outName; a.removeAttribute('aria-disabled');
-      item.el.querySelector('.cmp').hidden = !up;
-      setStatus(item, 'done', `Terminé · ${blob.size < 1048576 ? Math.ceil(blob.size / 1024) + ' Ko' : (blob.size / 1048576).toFixed(1) + ' Mo'}`);
+      item.done = { blob, dims, note, up, outName: item.file.name.replace(/\.[^.]+$/, '') + (mask ? '_sans-fond' : '') + (up ? `_${tag}_${w}x${h}.` : '.') + ext };
+      item.stuck = 0;
+      finish(item);
+      keep(item); store.clearTiles(item.id);
     } catch (e) {
-      if (e === STALE) { if (!item.removed) setStatus(item, 'queued', waitText(item)); continue; }
+      if (e === STALE) { item.stuck = 0; if (!item.removed) setStatus(item, 'queued', waitText(item)); continue; }
       console.error(e);
+      if (up && bitmap && !item.removed) {
+        resetEngine();
+        if (item.stuck <= 3) { setStatus(item, 'queued', 'Reprise…'); continue; }   // finished pieces are kept: this goes on from there
+      }
       if (!item.removed) setStatus(item, 'error', bitmap ? 'Le traitement a échoué, sans doute par manque de mémoire graphique. Rechargez la page' + (name === 'max' ? ' et essayez « Rapide ».' : ', puis réessayez.') : /hei[cf]/i.test(item.file.type + item.file.name)
         ? 'Erreur : format HEIC (iPhone) non lu par ce navigateur. Exportez la photo en JPEG ou ouvrez le site dans Safari.'
         : 'Erreur : image illisible ou format non pris en charge par ce navigateur');
@@ -471,6 +531,7 @@ drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add(
 drop.addEventListener('dragleave', () => drop.classList.remove('over'));
 drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
 document.addEventListener('paste', e => addFiles([...e.clipboardData.files]));
+resume();
 </script>
 <script src="detourage.js"></script>
 </body>
