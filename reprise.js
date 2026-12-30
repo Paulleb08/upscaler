@@ -8,14 +8,16 @@ const store = (() => {
     r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
   }).catch(e => { console.warn('Reprise indisponible', e); return null; });
   // Runs fn on both tables; resolves to its request's result, or undefined when storage fails (full, private browsing…).
+  // Some phones never answer: after 5 s, go on without storage. The work itself must not depend on it.
+  let dead = false;
   const run = async (mode, fn) => {
-    const db = await opening;
-    if (db) try {
-      return await new Promise((ok, no) => {
+    if (!dead) try {
+      const db = await within(opening, 5000, 'timeout');
+      return db && await within(new Promise((ok, no) => {
         const t = db.transaction(['items', 'tiles'], mode), r = fn(t.objectStore('items'), t.objectStore('tiles'));
         t.oncomplete = () => ok(r?.result); t.onabort = t.onerror = () => no(t.error);
-      });
-    } catch (e) { console.warn('Reprise', e); }
+      }), 5000, 'timeout');
+    } catch (e) { dead ||= e === 'timeout'; console.warn('Reprise', e); }
   };
   const tilesOf = id => IDBKeyRange.bound([id], [id, []]);
   return {

@@ -6,6 +6,9 @@ const MAX_IN = 1040000;                        // input pixels per pass: ×16 st
 const mk = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 const free = c => { if (c instanceof HTMLCanvasElement) c.width = c.height = 0; };
 
+// Nothing here may wait forever: past `ms`, fail with `error`.
+const within = (p, ms, error) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(no, ms, error); })]).finally(() => clearTimeout(t)); };
+
 // ---- Engine: both networks written directly in TensorFlow.js ops, weights stored as integers ----
 let ready, gpuLost;
 const scripts = {};
@@ -14,10 +17,11 @@ async function backend() {
   await script('vendor/tf.min.js');
   if (navigator.gpu) try {
     await script('vendor/tf-backend-webgpu.min.js');
-    if (await tf.setBackend('webgpu')) {
+    if (await within(tf.setBackend('webgpu'), 15000, new Error('pas de réponse'))) {
       if (!matchMedia('(pointer: coarse)').matches) { T = 128; STEP = T - 2 * PAD; }
       await tf.ready();
-      return gpuLost = lost(ok => tf.backend().device.lost.then(ok));
+      gpuLost = lost(ok => tf.backend().device.lost.then(ok));   // not returned: it never settles while all is well
+      return;
     }
   } catch (e) { console.warn('WebGPU indisponible', e); }
   tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', 128 * 1048576);   // hand unused memory back instead of hoarding it
@@ -32,7 +36,7 @@ function lost(watch) {
   p.catch(() => {});
   return p;
 }
-const orLost = p => Promise.race([p, gpuLost]);
+const orLost = p => within(Promise.race([p, gpuLost]), 60000, new Error('la carte graphique ne répond plus'));
 // Starts the engine afresh after such a loss.
 function resetEngine() {
   for (const k in models) delete models[k];
@@ -85,7 +89,7 @@ async function gap() { if (PHONE && !document.hidden) await sleep(GAP); work = 0
 async function breathe() {
   if (!PHONE || document.hidden || work * pace < SLICE) return;   // timers crawl in a hidden tab, and nobody is watching
   const b = tf.backend();
-  if (b.queue) { b.submitQueue(); await orLost(b.queue.onSubmittedWorkDone()); } else await orLost(b.gpgpu.createAndWaitForFence());
+  if (b.queue) { if (b.commandEncoder) { b.endComputePassEncoder(); b.submitQueue(); } await orLost(b.queue.onSubmittedWorkDone()); } else await orLost(b.gpgpu.createAndWaitForFence());
   pace = (Math.min(pace, 1e-6) + (performance.now() - since) / work) / 2;
   await gap();
 }
@@ -227,7 +231,7 @@ function busiest(bitmap, r) {
 let judgeApi = null;   // not named `claude`: the artifact viewer locks that global, and redeclaring it kills the whole script
 const claudeReady = (async () => {
   const s = await window.claude?.use?.('sample');
-  if ((await s?.limits())?.images?.maxCount >= 2) judgeApi = s;
+  if ((await within(Promise.resolve(s?.limits()), 10000))?.images?.maxCount >= 2) judgeApi = s;
   return !!judgeApi;
 })().catch(() => false);
 
@@ -262,7 +266,7 @@ async function judge(bitmap, name, scales, tick, say) {
   const images = await Promise.all([whole, sheet].map(c => new Promise(ok => c.toBlob(ok, 'image/jpeg', .92))));
   free(whole); free(sheet);
   say('Claude compare les essais…');
-  const v = await judgeApi.json(ASK(scales.length), { images, modelTier: 'complex' });
+  const v = await within(judgeApi.json(ASK(scales.length), { images, modelTier: 'complex' }), 120000, { code: 'timeout' });
   const i = 'ABCD'.indexOf(v?.choix), unit = n => Math.max(0, Math.min(1, Number(n) || 0));
   if (i < 0 || i > scales.length) throw { code: 'invalid_json' };
   return { scale: i ? scales[i - 1] : 0, sharpen: unit(v.nettete), contrast: unit(v.contraste), note: 'Claude : ' + String(v.raison || '').slice(0, 220) };

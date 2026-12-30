@@ -229,7 +229,7 @@ function choose(groupId, value) {
 // What a later visit needs to carry on. Cut-outs are quick to redo by hand and are not kept.
 function keep(i) {
   if (task !== 'up' || i.mask || i.removed) return;
-  return store.save({ id: i.id, file: i.file, plans: i.plans, stuck: i.stuck, done: i.done,
+  return store.save({ id: i.id, file: i.file, plans: i.plans, tries: i.tries, done: i.done,
     settings: { mode, res, orient, judge: $('judge').checked, device: RES.Appareil } });
 }
 async function resume() {
@@ -240,9 +240,10 @@ async function resume() {
   mode = s.mode; res = s.res; orient = s.orient; $('judge').checked = s.judge;
   choose('mode', mode); choose('res', res); choose('orient', orient); setTask('up');
   for (const { settings, ...rec } of recs) {
+    rec.tries ??= 0;
     addItem(rec);
     if (rec.done) finish(rec);
-    else if (rec.stuck > 3) setStatus(rec, 'error', 'Interrompu plusieurs fois au même endroit. Retirez la photo, puis rajoutez-la en mode « Rapide ».');
+    else if (rec.tries > 3) setStatus(rec, 'error', 'Interrompu plusieurs fois au même endroit. Retirez la photo, puis rajoutez-la en mode « Rapide ».');
   }
   refresh();
   run();
@@ -311,7 +312,7 @@ let lastId = 0;   // creation time in µs: sorts the photos and dates them
 function addFiles(files) {
   // No type filter: phones often label gallery/cloud photos "" or octet-stream; the decoder decides and errors are shown.
   for (const file of files) {
-    const item = { id: lastId = Math.max(lastId + 1, Date.now() * 1000), file, plans: {}, stuck: 0 };
+    const item = { id: lastId = Math.max(lastId + 1, Date.now() * 1000), file, plans: {}, tries: 0 };
     addItem(item);
     keep(item);
   }
@@ -400,7 +401,7 @@ async function run() {
       const dims = item.el.querySelector('.dims').textContent = `${bitmap.width} × ${bitmap.height}` + (up ? ` → ${w} × ${h}` : '');
       let note = '';
       if (up) {
-        item.stuck++;   // back to 0 at the first finished piece: a page that keeps crashing here must not retry forever
+        item.tries++;   // back to 0 at the first finished piece: a page that keeps crashing here must not retry forever
         await keep(item);
         const plan = item.plans[name] ??= await makePlan(bitmap, name, useClaude, tick, say);
         await keep(item);
@@ -409,7 +410,7 @@ async function run() {
           return { get: t.get, put: async (n, parts) => {
             if (item.removed) return;
             await t.put(n, parts);
-            if (item.stuck) { item.stuck = 0; await keep(item); }
+            if (item.tries) { item.tries = 0; await keep(item); }
           } };
         };
         ({ canvas, plain } = await restore(bitmap, w, h, { name, plan, tick, say, tiles }));
@@ -434,15 +435,15 @@ async function run() {
       const blob = await resizer.toBlob(canvas, mime, 0.95);
       tick();
       item.done = { blob, dims, note, up, outName: item.file.name.replace(/\.[^.]+$/, '') + (mask ? '_sans-fond' : '') + (up ? `_${tag}_${w}x${h}.` : '.') + ext };
-      item.stuck = 0;
+      item.tries = 0;
       finish(item);
       keep(item); store.clearTiles(item.id);
     } catch (e) {
-      if (e === STALE) { item.stuck = 0; if (!item.removed) setStatus(item, 'queued', waitText(item)); continue; }
+      if (e === STALE) { item.tries = 0; if (!item.removed) setStatus(item, 'queued', waitText(item)); continue; }
       console.error(e);
       if (up && bitmap && !item.removed) {
         resetEngine();
-        if (item.stuck <= 3) { setStatus(item, 'queued', 'Reprise…'); continue; }   // finished pieces are kept: this goes on from there
+        if (item.tries <= 3) { setStatus(item, 'queued', 'Reprise…'); continue; }   // finished pieces are kept: this goes on from there
       }
       if (!item.removed) setStatus(item, 'error', bitmap ? 'Le traitement a échoué, sans doute par manque de mémoire graphique. Rechargez la page' + (name === 'max' ? ' et essayez « Rapide ».' : ', puis réessayez.') : /hei[cf]/i.test(item.file.type + item.file.name)
         ? 'Erreur : format HEIC (iPhone) non lu par ce navigateur. Exportez la photo en JPEG ou ouvrez le site dans Safari.'
