@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Upscaler 4K</title>
-<meta name="description" content="Agrandissez vos images en 4K directement dans votre navigateur, une par une ou par lot.">
+<title>Modification image simple</title>
+<meta name="claude:search" content="Outil de retouche d’images en français, avec deux outils séparés : supprimer le fond d’une photo automatiquement, avec un lasso et un pinceau pour garder ou effacer des objets, ou restaurer et agrandir des photos floues ou compressées en 1080p, 2K ou 4K, une par une ou par lot, avec comparaison avant et après. Aussi appelé : détourage, background remover, upscaler 4K.">
+<meta name="description" content="Supprimez le fond de vos images ou rendez-les nettes jusqu’en 4K.">
 <style>
   :root {
     --bg: #f6f7f9; --card: #fff; --text: #16181d; --muted: #646b78; --border: #e2e5ea;
@@ -17,6 +18,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 1100px; margin: 0 auto; padding: 32px 16px 64px; }
@@ -74,13 +76,44 @@
   .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
   #detectInfo { flex-basis: 100%; font-size: .85rem; color: var(--muted); margin: 0; }
   #detectInfo:empty { display: none; }
+  .actions .cut { flex: 1; justify-content: center; }
+  .item.nobg .thumb { background: repeating-conic-gradient(#d4d7dd 0 25%, #fff 0 50%) 0 0 / 20px 20px; }
+  .item.nobg .thumb { position: relative; }
+  .item.nobg .thumb img { position: absolute; inset: 0; object-fit: contain; }
+  .check { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; }
+  .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+  .opts .help { flex-basis: 100%; margin: 0; font-size: .85rem; color: var(--muted); }
+  .note { font-size: .82rem; color: var(--muted); }
+  .note:empty { display: none; }
+  .actions:has(> [hidden]:only-child) { display: none; }
+  .actions .cmp { flex: 1; justify-content: center; }
+  #cmpDlg { width: min(1200px, 100vw - 16px); max-width: none; max-height: calc(100dvh - 16px); padding: 12px; border: 1px solid var(--border); border-radius: 14px;
+            background: var(--card); color: var(--text); overflow: hidden; }
+  #cmpDlg[open] { display: flex; flex-direction: column; gap: 10px; }
+  #cmpDlg::backdrop { background: rgb(0 0 0 / .7); }
+  .cmpHead { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .cmpHead strong { flex: 1 1 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cmpScroll { overflow: auto; min-height: 0; }
+  .cmpStage { position: relative; margin: 0 auto; }
+  .cmpStage img { display: block; width: 100%; height: 100%; max-width: none; }
+  #cmpBefore { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--at)) 0 0); }
+  .cmpStage i { position: absolute; top: 0; bottom: 0; left: var(--at); width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .5); }
+  .cmpBar { display: flex; gap: 10px; align-items: center; }
+  .cmpBar input { flex: 1; min-height: 36px; accent-color: var(--accent); }
   footer { margin-top: 40px; color: var(--muted); font-size: .82rem; text-align: center; }
+  main[data-task="cut"] .opts, main[data-task="up"] .cut { display: none; }
 </style>
+<link rel="stylesheet" href="detourage.css">
 </head>
 <body>
-<main>
-  <h1>Upscaler 4K</h1>
-  <p class="sub">Agrandissez vos images en 1080p, 2K, 4K ou à la résolution de votre écran, en paysage ou en vertical. Tout se fait dans votre navigateur : vos images ne quittent jamais votre appareil.</p>
+<main data-task="cut">
+  <h1>Modification image simple</h1>
+  <p class="sub">Supprimez le fond d’une image, ou rendez-lui sa netteté jusqu’en 4K. Le traitement se fait sur votre appareil.</p>
+
+  <div class="seg" id="task" role="group" aria-label="Outil" style="margin-bottom:16px">
+    <button data-v="cut" aria-pressed="true">✂️ Supprimer le fond</button>
+    <button data-v="up" aria-pressed="false">🔎 Restaurer et agrandir</button>
+  </div>
 
   <label class="drop" id="drop">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -95,9 +128,11 @@
   <section class="opts" aria-label="Réglages de sortie">
     <div><span class="label" id="modeLbl">Moteur</span>
       <div class="seg" id="mode" role="group" aria-labelledby="modeLbl">
-        <button data-v="fast" aria-pressed="true">⚡ Rapide</button>
-        <button data-v="ai" aria-pressed="false">✨ IA (meilleure qualité, plus lent)</button>
+        <button data-v="max" aria-pressed="true">Qualité maximale</button>
+        <button data-v="fast" aria-pressed="false">Rapide</button>
       </div></div>
+    <div id="judgeRow" hidden><span class="label">Contrôle qualité</span>
+      <label class="check"><input type="checkbox" id="judge" checked> Claude choisit la meilleure restauration</label></div>
     <div><span class="label" id="orientLbl">Format</span>
       <div class="seg" id="orient" role="group" aria-labelledby="orientLbl">
         <button data-v="land" aria-pressed="true">🖥️ Paysage (écran PC)</button>
@@ -111,6 +146,7 @@
       </div></div>
     <button id="detect">🔍 Détecter mon appareil</button>
     <p id="detectInfo" aria-live="polite"></p>
+    <p class="help">Les détails perdus (flou, bruit, compression) sont reconstruits. « Qualité maximale » demande un téléchargement de 17 Mo la première fois, et jusqu’à plusieurs minutes par image sur un téléphone.<span id="judgeHelp" hidden> Claude reçoit une copie réduite de la photo et compte dans votre utilisation de Claude. Décochez pour que rien ne quitte votre appareil.</span></p>
   </section>
 
   <div class="bar">
@@ -122,7 +158,7 @@
 
   <ul class="grid" id="grid"></ul>
 
-  <footer>Redimensionnement Lanczos3 avec accentuation des détails. Les photos sont exportées en JPEG (qualité 95 %), les images pouvant contenir de la transparence en PNG.</footer>
+  <footer>Les détails reconstruits sont une estimation plausible, pas la réalité retrouvée : un visage très petit ou un texte illisible peut être inventé. Les photos sont exportées en JPEG (qualité 95 %), les images pouvant contenir de la transparence en PNG.</footer>
 </main>
 
 <template id="tpl">
@@ -132,6 +168,9 @@
       <div class="name"></div>
       <div class="dims"></div>
       <div class="status">En attente…</div>
+      <div class="note"></div>
+      <div class="actions"><button class="cut">✂️ Supprimer le fond</button></div>
+      <div class="actions"><button class="cmp" hidden>Comparer avant / après</button></div>
       <div class="actions">
         <a class="btn dl" aria-disabled="true">Télécharger</a>
         <button class="rm" aria-label="Retirer l'image">✕</button>
@@ -140,11 +179,17 @@
   </li>
 </template>
 
+<dialog id="cmpDlg" aria-label="Comparaison avant et après">
+  <div class="cmpHead"><strong id="cmpName"></strong>
+    <div class="seg" id="cmpZoom" role="group" aria-label="Zoom"><button data-v="1" aria-pressed="true">Entière</button><button data-v="3" aria-pressed="false">× 3</button><button data-v="6" aria-pressed="false">× 6</button></div>
+    <button id="cmpClose">Fermer</button></div>
+  <div class="cmpScroll"><div class="cmpStage"><img id="cmpAfter" alt="Après restauration"><img id="cmpBefore" alt="Avant restauration"><i></i></div></div>
+  <label class="cmpBar"><span>Avant</span><input type="range" id="cmpAt" min="0" max="100" value="50" aria-label="Position de la séparation"><span>Après</span></label>
+</dialog>
+
 <script src="vendor/pica.min.js"></script>
 <script src="vendor/jszip.min.js"></script>
-<script src="vendor/tf.min.js"></script>
-<script src="vendor/upscaler.min.js"></script>
-<script src="vendor/esrgan-slim-x4/model.min.js"></script>
+<script src="restauration.js"></script>
 <script>
 const resizer = pica();
 const items = [];   // { file, el, preview, status: 'queued'|'working'|'done'|'error', blob, url, outName, removed }
@@ -155,29 +200,12 @@ const grid = $('grid'), info = $('info'), zipBtn = $('zip'), clearBtn = $('clear
 
 // Target frames as [long side, short side]; "Appareil" is added by device detection.
 const RES = { '1080p': [1920, 1080], '2K': [2560, 1440], '4K': [3840, 2160] };
-let res = '4K', orient = 'land', mode = 'fast', gen = 0; // gen bumps on every settings change
+let task = 'cut'; // 'cut' keeps the original size, 'up' enlarges
+let res = '4K', orient = 'land', mode = 'max', gen = 0; // gen bumps on every settings change
 $('mode').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== mode) { mode = v; choose('mode', v); applySettings(); } };
 
-// AI mode: ESRGAN (x4) rebuilds detail, then Lanczos fits the exact target size.
-// The input is first brought to ~target/4 so the network never does more work than needed.
-let aiModel;
-async function aiUpscale(bitmap, w, h, onProgress) {
-  aiModel ??= new Upscaler({ model: { ...ESRGANSlim4x, path: 'vendor/esrgan-slim-x4/model.json' } });
-  const sw = Math.min(bitmap.width, Math.ceil(w / 4)), sh = Math.min(bitmap.height, Math.ceil(h / 4));
-  const small = document.createElement('canvas');
-  small.width = sw; small.height = sh;
-  await resizer.resize(bitmap, small, { filter: 'lanczos3' });
-  const input = tf.browser.fromPixels(small);
-  small.width = small.height = 0;
-  const out = await aiModel.upscale(input, { output: 'tensor', patchSize: 64, padding: 6, progress: onProgress });
-  input.dispose();
-  const px = tf.tidy(() => out.clipByValue(0, 255).cast('int32'));
-  out.dispose();
-  const big = document.createElement('canvas');
-  await tf.browser.toPixels(px, big);
-  px.dispose();
-  return big;
-}
+$('judge').onchange = () => { for (const i of items) i.plans = {}; applySettings(); };
+claudeReady.then(ok => { $('judgeRow').hidden = $('judgeHelp').hidden = !ok; });
 
 // Fit inside the frame (landscape W×H, or H×W in portrait), keeping the image's aspect ratio.
 function fit(w, h, [long, short] = RES[res], o = orient) {
@@ -190,21 +218,37 @@ console.assert(fit(1920, 1080, RES['4K'], 'port') + '' === '2160,1215', 'fit 16:
 console.assert(fit(600, 800, RES['4K'], 'port') + '' === '2160,2880', 'fit portrait');
 console.assert(fit(500, 500, RES['1080p'], 'land') + '' === '1080,1080', 'fit square 1080p');
 
+$('task').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== task) { task = v; choose('task', v); document.querySelector('main').dataset.task = v; applySettings(); } };
+
 function choose(groupId, value) {
   for (const b of $(groupId).querySelectorAll('button')) b.setAttribute('aria-pressed', b.dataset.v === value);
 }
 // Settings changed: redo finished images with the new target.
 function applySettings() {
   gen++;
-  for (const i of items.filter(i => i.status === 'done')) {
-    URL.revokeObjectURL(i.url);
-    i.blob = i.url = null;
-    const a = i.el.querySelector('.dl');
-    a.removeAttribute('href'); a.setAttribute('aria-disabled', 'true');
-    setStatus(i, 'queued', 'En attente…');
-  }
+  for (const i of items) if (i.status === 'done' || i.status === 'queued') requeue(i);
   refresh();
   run();
+}
+function requeue(i) {
+  if (i.status === 'working') return; // run() sees the change and requeues it itself
+  if (i.url) URL.revokeObjectURL(i.url);
+  i.blob = i.url = null;
+  i.el.querySelector('.cmp').hidden = true;
+  i.el.querySelector('.note').textContent = '';
+  const a = i.el.querySelector('.dl');
+  a.removeAttribute('href'); a.setAttribute('aria-disabled', 'true');
+  setStatus(i, 'queued', waitText(i));
+}
+const todo = i => task === 'up' || i.mask;
+const waitText = i => todo(i) ? 'En attente…' : 'Fond pas encore supprimé';
+// Called by detourage.js when the person validates a cut-out.
+async function cutDone(it, thumb) {
+  requeue(it); run();
+  const url = URL.createObjectURL(await thumb);
+  if (it.removed) return URL.revokeObjectURL(url);
+  URL.revokeObjectURL(it.preview);
+  it.preview = it.el.querySelector('img').src = url;
 }
 $('orient').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== orient) { orient = v; choose('orient', v); applySettings(); } };
 $('res').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== res) { res = v; choose('res', v); applySettings(); } };
@@ -238,17 +282,21 @@ function addFiles(files) {
   for (const file of files) {
     // No type filter: phones often label gallery/cloud photos "" or octet-stream; the decoder decides and errors are shown.
     const el = $('tpl').content.firstElementChild.cloneNode(true);
-    const item = { file, el, status: 'queued', preview: URL.createObjectURL(file) };
+    const item = { file, el, status: 'queued', plans: {}, preview: URL.createObjectURL(file) };
     const img = el.querySelector('img');
     img.onerror = () => img.hidden = true;
     img.src = item.preview;
     el.querySelector('.name').textContent = el.querySelector('.name').title = file.name;
+    el.querySelector('.cut').onclick = () => openCutout(item);
+    el.querySelector('.cmp').onclick = () => compare(item);
     el.querySelector('.rm').onclick = () => removeItem(item);
     grid.append(el);
     items.push(item);
+    setStatus(item, 'queued', waitText(item));
   }
   refresh();
   run();
+  if (task === 'cut' && files.length === 1 && !$('cutDlg').open) openCutout(items.at(-1));
 }
 
 function removeItem(item) {
@@ -278,54 +326,70 @@ function refresh() {
   progress.max = n || 1;
   progress.value = finished;
   info.textContent = !n ? 'Aucune image pour le moment.'
-    : `${done} / ${n} image${n > 1 ? 's' : ''} en ${res === 'Appareil' ? 'résolution de l’appareil' : res}` +
+    : `${done} / ${n} image${n > 1 ? 's' : ''} ${task === 'cut' ? 'sans fond' : 'en ' + (res === 'Appareil' ? 'résolution de l’appareil' : res)}` +
       (errors ? ` · ${errors} erreur${errors > 1 ? 's' : ''}` : '') +
-      (finished < n ? ' · traitement en cours…' : ' · terminé');
+      (items.some(i => i.status === 'working') ? ' · traitement en cours…' : finished < n ? '' : ' · terminé');
 }
 
-// One image at a time: pica already splits each resize across several web workers,
-// and sequential processing keeps memory bounded on big batches.
+// One image at a time: the graphics card is already fully used, and memory stays bounded on big batches.
+const STALE = Symbol('settings changed');
 async function run() {
   if (running) return;
   running = true;
   let item;
-  while ((item = items.find(i => i.status === 'queued'))) {
-    setStatus(item, 'working', 'Agrandissement en cours…');
+  while ((item = items.find(i => i.status === 'queued' && todo(i)))) {
+    setStatus(item, 'working', task === 'up' ? 'Analyse de la photo…' : 'Création de l’image…');
     let bitmap, canvas;
-    const g = gen, useAi = mode === 'ai', tag = res.toLowerCase() + (useAi ? '_ia' : '');
-    let src;
+    const mask = item.mask; // set by detourage.js once the background is removed
+    item.el.classList.toggle('nobg', !!mask);
+    const g = gen, up = task === 'up', name = mode, useClaude = $('judge').checked, tag = res.toLowerCase();
+    let plain = false;
+    // Restoring takes a while: stop as soon as the result is no longer wanted.
+    const tick = () => { if (item.removed || g !== gen || mask !== item.mask) throw STALE; };
+    const say = text => setStatus(item, 'working', text);
     try {
       bitmap = await createImageBitmap(item.file);
-      const [w, h] = fit(bitmap.width, bitmap.height);
-      item.el.querySelector('.dims').textContent = `${bitmap.width} × ${bitmap.height} → ${w} × ${h}`;
-      canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = h;
-      // AI only helps when enlarging; a bigger source is just downscaled.
-      if (useAi && w > bitmap.width) {
-        setStatus(item, 'working', 'IA : chargement du modèle…');
-        src = await aiUpscale(bitmap, w, h, p => setStatus(item, 'working', `IA : ${Math.round(p * 100)} %`));
+      const [w, h] = up ? fit(bitmap.width, bitmap.height) : [bitmap.width, bitmap.height];
+      item.el.querySelector('.dims').textContent = `${bitmap.width} × ${bitmap.height}` + (up ? ` → ${w} × ${h}` : '');
+      if (up) {
+        const plan = item.plans[name] ??= await makePlan(bitmap, name, useClaude, tick, say);
+        ({ canvas, plain } = await restore(bitmap, w, h, { name, plan, tick, say }));
+        item.el.querySelector('.note').textContent = plan.note || (plain ? 'Photo déjà nette à cette taille : seulement redimensionnée.' : '');
+      } else {
+        canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(bitmap, 0, 0);
       }
-      await resizer.resize(src || bitmap, canvas, src ? { filter: 'lanczos3' }
-        : { filter: 'lanczos3', unsharpAmount: 80, unsharpRadius: 0.6, unsharpThreshold: 2 });
-      const [mime, ext] = outputType(item.file);
+      if (mask) {
+        const c = canvas.getContext('2d');
+        c.imageSmoothingQuality = 'high';
+        c.globalCompositeOperation = 'destination-in';
+        c.drawImage(mask, 0, 0, w, h);
+      }
+      if (up) {
+        const k = Math.min(1, 640 / Math.max(w, h)), small = await shrink(canvas, w * k, h * k);
+        item.el.querySelector('img').src = small.toDataURL(mask ? 'image/png' : 'image/jpeg', .9);
+        free(small);
+      }
+      const [mime, ext] = mask ? ['image/png', 'png'] : outputType(item.file);
       const blob = await resizer.toBlob(canvas, mime, 0.95);
-      if (item.removed) continue;
-      if (g !== gen) { setStatus(item, 'queued', 'En attente…'); continue; } // settings changed mid-resize
+      tick();
       item.blob = blob;
       item.url = URL.createObjectURL(blob);
-      item.outName = item.file.name.replace(/\.[^.]+$/, '') + `_${tag}_${w}x${h}.` + ext;
+      item.outName = item.file.name.replace(/\.[^.]+$/, '') + (mask ? '_sans-fond' : '') + (up ? `_${tag}_${w}x${h}.` : '.') + ext;
       const a = item.el.querySelector('.dl');
       a.href = item.url; a.download = item.outName; a.removeAttribute('aria-disabled');
+      item.el.querySelector('.cmp').hidden = !up;
       setStatus(item, 'done', `Terminé · ${blob.size < 1048576 ? Math.ceil(blob.size / 1024) + ' Ko' : (blob.size / 1048576).toFixed(1) + ' Mo'}`);
     } catch (e) {
+      if (e === STALE) { if (!item.removed) setStatus(item, 'queued', waitText(item)); continue; }
       console.error(e);
-      if (!item.removed) setStatus(item, 'error', /hei[cf]/i.test(item.file.type + item.file.name)
+      if (!item.removed) setStatus(item, 'error', bitmap ? 'Le traitement a échoué, sans doute par manque de mémoire graphique. Rechargez la page' + (name === 'max' ? ' et essayez « Rapide ».' : ', puis réessayez.') : /hei[cf]/i.test(item.file.type + item.file.name)
         ? 'Erreur : format HEIC (iPhone) non lu par ce navigateur. Exportez la photo en JPEG ou ouvrez le site dans Safari.'
         : 'Erreur : image illisible ou format non pris en charge par ce navigateur');
     } finally {
       bitmap?.close();
       if (canvas) canvas.width = canvas.height = 0; // free the 4K canvases right away
-      if (src) src.width = src.height = 0;
     }
   }
   running = false;
@@ -347,7 +411,7 @@ grid.addEventListener('click', e => {
   const item = a && items.find(i => i.el.contains(a));
   if (!item?.blob || !dl) return;
   e.preventDefault();
-  saveFile(item.outName, item.blob).catch(err => err?.code !== 'declined' && alert('Téléchargement impossible : ' + err.message));
+  saveFile(item.outName, item.blob).catch(err => err?.code !== 'declined' && (info.textContent = 'Téléchargement impossible : ' + err.message));
 });
 
 zipBtn.onclick = async () => {
@@ -364,14 +428,40 @@ zipBtn.onclick = async () => {
     }
     // Images are already compressed: STORE avoids wasting time recompressing them.
     const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-    await saveFile('images_upscalees.zip', blob);
+    await saveFile(task === 'cut' ? 'images_sans-fond.zip' : 'images_restaurees.zip', blob);
   } catch (e) {
     if (e?.code === 'declined') return refresh();
     console.error(e);
-    alert('Impossible de créer le ZIP : ' + e.message);
+    refresh();
+    info.textContent = 'Impossible de créer le ZIP : ' + e.message;
+    return;
   }
   refresh();
 };
+
+// Before / after viewer
+let cmpUrl;
+function compare(item) {
+  const stage = document.querySelector('.cmpStage'), after = $('cmpAfter');
+  cmpUrl = URL.createObjectURL(item.file);
+  $('cmpBefore').src = cmpUrl; after.src = item.url;
+  $('cmpName').textContent = item.file.name;
+  stage.style.setProperty('--at', $('cmpAt').value + '%');
+  $('cmpDlg').showModal();
+  after.onload = () => { stage.dataset.ratio = after.naturalWidth / after.naturalHeight; zoomTo(1); };
+}
+function zoomTo(z) {
+  const stage = document.querySelector('.cmpStage'), box = stage.parentElement, ratio = +stage.dataset.ratio;
+  const w = Math.min($('cmpDlg').clientWidth - 24, (innerHeight - 190) * ratio);
+  const old = stage.offsetWidth || 1, mx = (box.scrollLeft + box.clientWidth / 2) / old, my = (box.scrollTop + box.clientHeight / 2) / (stage.offsetHeight || 1);
+  stage.style.width = w * z + 'px'; stage.style.height = w * z / ratio + 'px';
+  box.scrollLeft = z > 1 ? mx * w * z - box.clientWidth / 2 : 0; box.scrollTop = z > 1 ? my * w * z / ratio - box.clientHeight / 2 : 0;
+  choose('cmpZoom', String(z));
+}
+$('cmpZoom').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v) zoomTo(+v); };
+$('cmpAt').oninput = e => document.querySelector('.cmpStage').style.setProperty('--at', e.target.value + '%');
+$('cmpClose').onclick = () => $('cmpDlg').close();
+$('cmpDlg').onclose = () => { URL.revokeObjectURL(cmpUrl); $('cmpBefore').removeAttribute('src'); $('cmpAfter').removeAttribute('src'); };
 
 clearBtn.onclick = () => [...items].forEach(removeItem);
 
@@ -382,5 +472,6 @@ drop.addEventListener('dragleave', () => drop.classList.remove('over'));
 drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
 document.addEventListener('paste', e => addFiles([...e.clipboardData.files]));
 </script>
+<script src="detourage.js"></script>
 </body>
 </html>
